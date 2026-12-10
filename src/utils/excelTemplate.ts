@@ -1,4 +1,5 @@
 import ExcelJS from 'exceljs';
+import { XlsxPatcher, type CellWrite } from './xlsxPatch.ts';
 import {
   computeMention,
   computeObservationBasis,
@@ -689,27 +690,6 @@ export function computeStudentMatches(
   return results;
 }
 
-function writeCellPreservingStyle(
-  row: ExcelJS.Row,
-  colIndex: number,
-  value: string | number | null,
-  onlyIfEmpty = false
-) {
-  const cell = row.getCell(colIndex).master;
-  if (value === null || value === '') return;
-  if (onlyIfEmpty) {
-    if (isFormulaCell(cell)) return;
-    const existing = readCellText(cell);
-    if (existing !== '') return;
-  }
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) return;
-    cell.value = value;
-  } else {
-    cell.value = neutralizeSpreadsheetFormula(value);
-  }
-}
-
 export function findBestMatchingSheet(
   sheets: ExcelWorksheetSummary[],
   gradeData: GradeSheetData
@@ -757,16 +737,36 @@ export function findBestMatchingSheet(
   };
 }
 
-function applyJobToWorksheet(
-  worksheet: ExcelJS.Worksheet,
+/**
+ * Calcule la liste des cellules à écrire (sans rien modifier) : uniquement les
+ * notes, les observations et — pour les lignes ajoutées — les noms.
+ */
+function planJobWrites(
+  lastRowNumber: number,
   mapping: ExcelTemplateMapping,
   gradeData: GradeSheetData,
   matches: Record<string, { matchedExcelRowIndex: number | null }>,
   manualOverrides: Record<string, number | null>
-): number {
+): { writes: CellWrite[]; writtenCount: number } {
+  const writes: CellWrite[] = [];
+  const writeCell = (
+    rowNum: number,
+    col: number,
+    value: string | number | null,
+    onlyIfEmpty = false
+  ) => {
+    if (value === null || value === '') return;
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) return;
+      writes.push({ row: rowNum, col, value, onlyIfEmpty });
+    } else {
+      writes.push({ row: rowNum, col, value: neutralizeSpreadsheetFormula(value), onlyIfEmpty });
+    }
+  };
+
   let nextAppendRow = Math.max(
     mapping.startDataRowIndex,
-    (worksheet.lastRow?.number ?? mapping.startDataRowIndex - 1) + 1
+    (lastRowNumber > 0 ? lastRowNumber : mapping.startDataRowIndex - 1) + 1
   );
 
   // In fill_sequential mode, start cleanly at startDataRowIndex
@@ -793,7 +793,7 @@ function applyJobToWorksheet(
 
     if (targetRowNum === null) continue;
 
-    const row = worksheet.getRow(targetRowNum);
+    const rowNum = targetRowNum;
     writtenCount++;
 
     // In match_existing mode on an existing row, don't overwrite the template's official student names unless appending a new row!
@@ -802,20 +802,20 @@ function applyJobToWorksheet(
       (matches[student.id]?.matchedExcelRowIndex === null && manualOverrides[student.id] === undefined);
 
     if (isAppendedRow && !mapping.pasteOnlyGrades) {
-      if (mapping.numeroCol) writeCellPreservingStyle(row, mapping.numeroCol, student.numero, mapping.onlyFillEmptyCells);
+      if (mapping.numeroCol) writeCell(rowNum, mapping.numeroCol, student.numero, mapping.onlyFillEmptyCells);
       if (mapping.matriculeCol && student.matricule) {
-        writeCellPreservingStyle(row, mapping.matriculeCol, student.matricule, mapping.onlyFillEmptyCells);
+        writeCell(rowNum, mapping.matriculeCol, student.matricule, mapping.onlyFillEmptyCells);
       }
       if (mapping.fullNameCol) {
-        writeCellPreservingStyle(
-          row,
+        writeCell(
+          rowNum,
           mapping.fullNameCol,
           `${student.nom.toUpperCase()} ${student.prenom}`.trim(),
           mapping.onlyFillEmptyCells
         );
       } else {
-        if (mapping.nomCol) writeCellPreservingStyle(row, mapping.nomCol, student.nom.toUpperCase(), mapping.onlyFillEmptyCells);
-        if (mapping.prenomCol) writeCellPreservingStyle(row, mapping.prenomCol, student.prenom, mapping.onlyFillEmptyCells);
+        if (mapping.nomCol) writeCell(rowNum, mapping.nomCol, student.nom.toUpperCase(), mapping.onlyFillEmptyCells);
+        if (mapping.prenomCol) writeCell(rowNum, mapping.prenomCol, student.prenom, mapping.onlyFillEmptyCells);
       }
     }
 
@@ -827,9 +827,9 @@ function applyJobToWorksheet(
       if (!entry) continue;
 
       if (entry.value !== null && !Number.isNaN(entry.value)) {
-        writeCellPreservingStyle(row, targetColIdx, entry.value, mapping.onlyFillEmptyCells);
+        writeCell(rowNum, targetColIdx, entry.value, mapping.onlyFillEmptyCells);
       } else if (entry.rawText.trim()) {
-        writeCellPreservingStyle(row, targetColIdx, entry.rawText.trim(), mapping.onlyFillEmptyCells);
+        writeCell(rowNum, targetColIdx, entry.rawText.trim(), mapping.onlyFillEmptyCells);
       }
     }
 
@@ -859,8 +859,8 @@ function applyJobToWorksheet(
         }
       }
       if (obsToWrite) {
-        writeCellPreservingStyle(
-          row,
+        writeCell(
+          rowNum,
           mapping.observationCol,
           obsToWrite,
           mapping.onlyFillEmptyCells
@@ -869,7 +869,7 @@ function applyJobToWorksheet(
     }
   }
 
-  return writtenCount;
+  return { writes, writtenCount };
 }
 
 export async function injectMultipleSheetsIntoExcelWorkbook(
@@ -881,41 +881,42 @@ export async function injectMultipleSheetsIntoExcelWorkbook(
     matches: Record<string, { matchedExcelRowIndex: number | null }>;
     manualOverrides: Record<string, number | null>;
   }>
-): Promise<{ blob: Blob; totalWrittenCount: number; sheetsFilled: string[] }> {
+): Promise<{
+  blob: Blob;
+  totalWrittenCount: number;
+  sheetsFilled: string[];
+  skippedFormulaCells: number;
+}> {
   if (originalBuffer.byteLength <= 0 || originalBuffer.byteLength > MAX_XLSX_BYTES) {
     throw new Error('La taille du fichier Excel dépasse la limite autorisée (20 Mo).');
   }
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(originalBuffer);
+  // Le fichier d'origine n'est jamais rechargé/réécrit par une bibliothèque Excel :
+  // on ne modifie que les cellules visées (voir xlsxPatch.ts).
+  const patcher = await XlsxPatcher.open(originalBuffer);
 
   let totalWrittenCount = 0;
   const sheetsFilled: string[] = [];
 
   for (const job of jobs) {
-    const worksheet = workbook.getWorksheet(job.sheetName);
-    if (!worksheet) {
-      throw new Error(`La feuille « ${job.sheetName} » est introuvable dans le fichier Excel.`);
-    }
-    const count = applyJobToWorksheet(
-      worksheet,
+    const lastRow = await patcher.getLastRow(job.sheetName);
+    const { writes, writtenCount } = planJobWrites(
+      lastRow,
       job.mapping,
       job.gradeData,
       job.matches,
       job.manualOverrides
     );
-    totalWrittenCount += count;
+    await patcher.applyWrites(job.sheetName, writes);
+    totalWrittenCount += writtenCount;
     sheetsFilled.push(job.sheetName);
   }
 
-  const outBuffer = await workbook.xlsx.writeBuffer();
-  const blob = new Blob([outBuffer], {
-    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  });
-
+  const blob = await patcher.toBlob();
   return {
     blob,
     totalWrittenCount,
     sheetsFilled,
+    skippedFormulaCells: patcher.skippedFormulaCells,
   };
 }
 

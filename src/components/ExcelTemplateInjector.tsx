@@ -408,7 +408,7 @@ export const ExcelTemplateInjector: React.FC<ExcelTemplateInjectorProps> = ({
       };
       const jobList = Object.values(combinedJobs);
 
-      const { blob, totalWrittenCount, sheetsFilled } =
+      const { blob, totalWrittenCount, sheetsFilled, skippedFormulaCells } =
         await injectMultipleSheetsIntoExcelWorkbook(template.buffer, jobList);
 
       const baseName =
@@ -426,10 +426,18 @@ export const ExcelTemplateInjector: React.FC<ExcelTemplateInjectorProps> = ({
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
 
+      const formulaNote =
+        skippedFormulaCells > 0
+          ? lang === 'ar'
+            ? ` — تم تجاهل ${skippedFormulaCells} خلية تحتوي على معادلة (لم يتم تعديلها).`
+            : lang === 'fr'
+            ? ` — ${skippedFormulaCells} case(s) contenant une formule ont été laissées intactes.`
+            : ` — ${skippedFormulaCells} formula cell(s) were left untouched.`
+          : '';
       setStatusMessage(
-        sheetsFilled.length > 1
+        (sheetsFilled.length > 1
           ? t.successMultiSheetInjected(totalWrittenCount, sheetsFilled.length, outputName)
-          : t.successInjected(totalWrittenCount, outputName)
+          : t.successInjected(totalWrittenCount, outputName)) + formulaNote
       );
     } catch (err: unknown) {
       setErrorMessage(err instanceof Error ? err.message : t.errInject);
