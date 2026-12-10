@@ -1,10 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Camera, FileSpreadsheet, History, Megaphone, Plus } from 'lucide-react';
 import { TopBar, type ActiveTab } from './components/TopBar.tsx';
 import { CapturePanel } from './components/CapturePanel.tsx';
 import { ImageInspector } from './components/ImageInspector.tsx';
 import { CompetencyScan } from './components/CompetencyScan.tsx';
 import { SheetTabs } from './components/SheetTabs.tsx';
+import { DistributeScanModal } from './components/DistributeScanModal.tsx';
+import {
+  buildSheetShare,
+  countDistinctSheets,
+  planDistribution,
+  type StudentSheetSuggestion,
+} from './utils/distributeScan.ts';
 import { GradeSpreadsheet } from './components/GradeSpreadsheet.tsx';
 import { GradeStatsDashboard } from './components/GradeStatsDashboard.tsx';
 import { ExcelTemplateInjector } from './components/ExcelTemplateInjector.tsx';
@@ -113,6 +120,12 @@ export default function App() {
   const [savedSheetJobs, setSavedSheetJobs] = useState<Record<string, MultiSheetInjectionJob>>({});
   const [manualSheetLocked, setManualSheetLocked] = useState(false);
   const [sheetWorkspaces, setSheetWorkspaces] = useState<Record<string, SheetWorkspace>>({});
+  const [distributeOpen, setDistributeOpen] = useState(false);
+  const [distributeSuggestions, setDistributeSuggestions] = useState<
+    Record<string, StudentSheetSuggestion>
+  >({});
+  const [distributeAssignments, setDistributeAssignments] = useState<Record<string, string | null>>({});
+  const [checkDistributeAfterScan, setCheckDistributeAfterScan] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [copiedJustNow, setCopiedJustNow] = useState(false);
@@ -367,6 +380,126 @@ export default function App() {
     );
   };
 
+  // Feuilles déjà réparties (autres onglets) qui n'ont pas encore été enregistrées :
+  // elles sont injectées automatiquement avec la feuille active.
+  const pendingSheetJobs = useMemo<MultiSheetInjectionJob[]>(() => {
+    if (!loadedTemplate) return [];
+    const currentName = templateMapping?.sheetName;
+    const jobs: MultiSheetInjectionJob[] = [];
+    for (const [name, ws] of Object.entries(sheetWorkspaces)) {
+      if (name === currentName || savedSheetJobs[name]) continue;
+      if (!ws.sheetData || ws.sheetData.students.length === 0) continue;
+      const sheet = loadedTemplate.sheets.find((sh) => sh.name === name);
+      if (!sheet) continue;
+      const mapping = ws.mapping ?? autoSuggestMapping(sheet, ws.sheetData);
+      const matches = computeStudentMatches(sheet, mapping, ws.sheetData.students);
+      const matched = Object.values(matches).filter((m) => m.matchedExcelRowIndex !== null).length;
+      const unmatched = ws.sheetData.students.length - matched;
+      jobs.push({
+        sheetName: name,
+        mapping,
+        gradeData: ws.sheetData,
+        matches,
+        manualOverrides: {},
+        writtenCount:
+          mapping.writeMode === 'fill_sequential'
+            ? ws.sheetData.students.length
+            : matched + (mapping.appendUnmatched ? unmatched : 0),
+      });
+    }
+    return jobs;
+  }, [loadedTemplate, savedSheetJobs, sheetWorkspaces, templateMapping?.sheetName]);
+
+  const openDistribute = () => {
+    if (!loadedTemplate || !sheetData || sheetData.students.length === 0) return;
+    const plan = planDistribution(loadedTemplate.sheets, sheetData);
+    setDistributeSuggestions(plan);
+    const initial: Record<string, string | null> = {};
+    for (const st of sheetData.students) initial[st.id] = plan[st.id]?.sheetName ?? null;
+    setDistributeAssignments(initial);
+    setDistributeOpen(true);
+  };
+
+  // Après un scan : si les élèves appartiennent à plusieurs feuilles, proposer la répartition.
+  useEffect(() => {
+    if (!checkDistributeAfterScan) return;
+    setCheckDistributeAfterScan(false);
+    if (!loadedTemplate || loadedTemplate.sheets.length < 2 || !sheetData) return;
+    if (sheetData.students.length === 0) return;
+    const plan = planDistribution(loadedTemplate.sheets, sheetData);
+    if (countDistinctSheets(plan) >= 2) {
+      setDistributeSuggestions(plan);
+      const initial: Record<string, string | null> = {};
+      for (const st of sheetData.students) initial[st.id] = plan[st.id]?.sheetName ?? null;
+      setDistributeAssignments(initial);
+      setDistributeOpen(true);
+    }
+  }, [checkDistributeAfterScan, loadedTemplate, sheetData]);
+
+  const confirmDistribute = () => {
+    if (!loadedTemplate || !sheetData) return;
+    const currentName = templateMapping?.sheetName ?? loadedTemplate.sheets[0]?.name;
+    if (!currentName) return;
+
+    const groups: Record<string, typeof sheetData.students> = {};
+    for (const st of sheetData.students) {
+      const target = distributeAssignments[st.id] ?? currentName;
+      (groups[target] ??= []).push(st);
+    }
+
+    const nextWorkspaces: Record<string, SheetWorkspace> = { ...sheetWorkspaces };
+    for (const [name, group] of Object.entries(groups)) {
+      const sheet = loadedTemplate.sheets.find((s) => s.name === name);
+      if (!sheet) continue;
+      const existing = name === currentName ? null : sheetWorkspaces[name]?.sheetData ?? null;
+      let share = buildSheetShare(sheetData, group, existing);
+      const mapping = autoSuggestMapping(sheet, share);
+      share = applyNameSpellCheck(share, loadedTemplate, mapping);
+      share = populateAutoObservations(
+        share,
+        mapping.observationLang ?? detectPreferredObservationLang(share, lang),
+        false,
+        mapping.observationSourceColId
+      );
+      nextWorkspaces[name] = {
+        sheetData: share,
+        pages: name === currentName ? pages : sheetWorkspaces[name]?.pages?.length ? sheetWorkspaces[name].pages : pages,
+        currentHistoryId: null,
+        isHistorySynced: false,
+        mapping,
+      };
+    }
+
+    // La feuille active prend sa part ; si elle n'en a pas, on ouvre la première feuille remplie.
+    const activeName = groups[currentName]
+      ? currentName
+      : Object.keys(groups).find((n) => nextWorkspaces[n]?.sheetData) ?? currentName;
+    const activeWs = nextWorkspaces[activeName];
+
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    if (activeName !== currentName && !groups[currentName]) {
+      nextWorkspaces[currentName] = {
+        sheetData: null,
+        pages: [],
+        currentHistoryId: null,
+        isHistorySynced: false,
+        mapping: templateMapping,
+      };
+    }
+    setSheetWorkspaces(nextWorkspaces);
+    setSheetData(activeWs?.sheetData ?? null);
+    setPages(activeWs?.pages ?? []);
+    setCurrentHistoryId(null);
+    setIsHistorySynced(false);
+    setManualSheetLocked(true);
+    if (activeWs?.mapping) setTemplateMapping(activeWs.mapping);
+    setDistributeOpen(false);
+    setActiveTab('tableau');
+  };
+
   const handleSelectCaptureSheetName = (sheetName: string) => {
     switchToSheet(sheetName);
   };
@@ -540,6 +673,7 @@ export default function App() {
 
       setPages(nextPages);
       setSheetData(nextSheetData);
+      setCheckDistributeAfterScan(true);
 
       // Persist scanned sheet automatically to local history file
       try {
@@ -888,6 +1022,7 @@ export default function App() {
             lang={lang}
             activeName={templateMapping?.sheetName ?? null}
             onSelect={handleSelectSheetTab}
+            onDistribute={sheetData && sheetData.students.length > 0 ? openDistribute : undefined}
             tabs={loadedTemplate.sheets.map((sh) => ({
               name: sh.name,
               done: Boolean(savedSheetJobs[sh.name]),
@@ -898,6 +1033,21 @@ export default function App() {
             }))}
           />
         )}
+
+      {distributeOpen && loadedTemplate && sheetData && (
+        <DistributeScanModal
+          lang={lang}
+          sheetNames={loadedTemplate.sheets.map((s) => s.name)}
+          students={sheetData.students}
+          suggestions={distributeSuggestions}
+          assignments={distributeAssignments}
+          onChangeAssignment={(id, name) =>
+            setDistributeAssignments((prev) => ({ ...prev, [id]: name }))
+          }
+          onConfirm={confirmDistribute}
+          onClose={() => setDistributeOpen(false)}
+        />
+      )}
 
       <main className="flex-1 pb-24 md:pb-6">
         {activeTab === 'capture' && (
@@ -1051,6 +1201,7 @@ export default function App() {
             onSaveSheetJob={handleSaveSheetJob}
             onSaveSheetAndScanNext={handleSaveSheetAndScanNext}
             onSwitchSheet={handleSelectSheetTab}
+            pendingSheetJobs={pendingSheetJobs}
             onUpdateGradeData={handleSheetDataEdited}
             onUploadTemplateFile={handleUploadTemplateFile}
             onUpdateMapping={setTemplateMapping}

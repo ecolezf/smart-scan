@@ -37,6 +37,8 @@ interface ExcelTemplateInjectorProps {
   onSaveSheetJob: (job: MultiSheetInjectionJob) => void;
   onSaveSheetAndScanNext: (job: MultiSheetInjectionJob) => void;
   onSwitchSheet: (sheetName: string) => void;
+  /** Autres feuilles déjà réparties, injectées automatiquement avec la feuille active. */
+  pendingSheetJobs: MultiSheetInjectionJob[];
   onUpdateGradeData: (next: GradeSheetData) => void;
   onUploadTemplateFile: (file: File) => Promise<void>;
   onUpdateMapping: (next: ExcelTemplateMapping) => void;
@@ -72,6 +74,7 @@ export const ExcelTemplateInjector: React.FC<ExcelTemplateInjectorProps> = ({
   onSaveSheetJob,
   onSaveSheetAndScanNext,
   onSwitchSheet,
+  pendingSheetJobs,
   onUpdateGradeData,
   onUploadTemplateFile,
   onUpdateMapping,
@@ -399,6 +402,7 @@ export const ExcelTemplateInjector: React.FC<ExcelTemplateInjectorProps> = ({
     try {
       onSaveSheetJob(currentJob);
       const combinedJobs: Record<string, MultiSheetInjectionJob> = {
+        ...Object.fromEntries(pendingSheetJobs.map((j) => [j.sheetName, j])),
         ...savedSheetJobs,
         [currentJob.sheetName]: currentJob,
       };
@@ -622,6 +626,16 @@ export const ExcelTemplateInjector: React.FC<ExcelTemplateInjectorProps> = ({
               </div>
             </div>
           )
+        )}
+
+        {template && pendingSheetJobs.length > 0 && (
+          <p className="text-xs font-medium text-sky-800 dark:text-sky-300 pt-1">
+            {lang === 'ar'
+              ? `سيتم أيضًا ملء الأوراق التالية عند التصدير: ${pendingSheetJobs.map((j) => j.sheetName).join('، ')}`
+              : lang === 'fr'
+              ? `Ces feuilles seront aussi remplies à l’export : ${pendingSheetJobs.map((j) => j.sheetName).join(', ')}`
+              : `These sheets will also be filled on export: ${pendingSheetJobs.map((j) => j.sheetName).join(', ')}`}
+          </p>
         )}
 
         {template && Object.keys(savedSheetJobs).length > 0 && (
