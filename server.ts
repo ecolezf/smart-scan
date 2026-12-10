@@ -2493,7 +2493,7 @@ export async function startServer(customPort?: number) {
 
       const safeReferenceStudents = Array.isArray(referenceStudents)
         ? referenceStudents
-            .slice(0, 150)
+            .slice(0, 600)
             .map((name) => sanitizeSafeString(name, 80))
             .filter(Boolean)
         : [];

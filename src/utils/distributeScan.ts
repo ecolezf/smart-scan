@@ -57,8 +57,9 @@ export function buildSheetShare(
 ): GradeSheetData {
   let merged = students;
   if (existing && existing.students.length > 0) {
-    const known = new Set(existing.students.map(studentKey));
-    merged = [...existing.students, ...students.filter((s) => !known.has(studentKey(s)))];
+    // Un élève rescanné remplace son ancienne ligne ; les autres sont conservés.
+    const incoming = new Set(students.map(studentKey));
+    merged = [...existing.students.filter((s) => !incoming.has(studentKey(s))), ...students];
   }
   return {
     ...source,

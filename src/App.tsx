@@ -125,7 +125,12 @@ export default function App() {
     Record<string, StudentSheetSuggestion>
   >({});
   const [distributeAssignments, setDistributeAssignments] = useState<Record<string, string | null>>({});
-  const [checkDistributeAfterScan, setCheckDistributeAfterScan] = useState(false);
+  const [distributionNotice, setDistributionNotice] = useState<string | null>(null);
+  const fullScanRef = useRef<{
+    data: GradeSheetData;
+    historyId: string | null;
+    pages: PageImage[];
+  } | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [copiedJustNow, setCopiedJustNow] = useState(false);
@@ -289,6 +294,8 @@ export default function App() {
     setLoadedTemplate(inspected);
     setSavedSheetJobs({});
     setSheetWorkspaces({});
+    setDistributionNotice(null);
+    fullScanRef.current = null;
     setManualSheetLocked(false);
 
     let nextMapping: ExcelTemplateMapping | null = null;
@@ -460,23 +467,6 @@ export default function App() {
 
   const openDistribute = () => startDistribute(getDistributionSource());
 
-  // Après un scan : proposer la répartition si des élèves appartiennent à d'autres feuilles.
-  useEffect(() => {
-    if (!checkDistributeAfterScan) return;
-    setCheckDistributeAfterScan(false);
-    if (!loadedTemplate || loadedTemplate.sheets.length < 2 || !sheetData) return;
-    if (sheetData.students.length === 0) return;
-    const liveName = templateMapping?.sheetName ?? loadedTemplate.sheets[0].name;
-    const plan = planDistribution(loadedTemplate.sheets, sheetData);
-    const matchedSheets = new Set(
-      Object.values(plan)
-        .map((p) => p.sheetName)
-        .filter((n): n is string => n !== null)
-    );
-    const needsMove = [...matchedSheets].some((n) => n !== liveName);
-    if (needsMove) startDistribute({ name: liveName, data: sheetData, pages });
-  }, [checkDistributeAfterScan, loadedTemplate, sheetData]);
-
   const confirmDistribute = () => {
     if (!loadedTemplate || !distributeSource) return;
     const src = distributeSource;
@@ -623,6 +613,141 @@ export default function App() {
     }
   };
 
+  /**
+   * Un seul scan, plusieurs feuilles : chaque élève est placé directement dans l'onglet
+   * (feuille Excel) où son nom figure, sans étape de validation. En naviguant entre les
+   * onglets, on retrouve le résultat dans chaque feuille.
+   */
+  const applyScanAcrossSheets = async (
+    payload: GradeSheetData,
+    dataUrl: string,
+    append: boolean
+  ) => {
+    if (!loadedTemplate) return;
+    const sheets = loadedTemplate.sheets;
+    const liveName = templateMapping?.sheetName ?? sheets[0].name;
+    const pagePrefix = lang === 'ar' ? 'صفحة' : 'Page';
+
+    // 1) Quelle feuille pour quel élève ?
+    const plan = planDistribution(sheets, payload);
+    const groups: Record<string, GradeSheetData['students']> = {};
+    const unmatched: GradeSheetData['students'] = [];
+    for (const st of payload.students) {
+      const name = plan[st.id]?.sheetName;
+      if (name) (groups[name] ??= []).push(st);
+      else unmatched.push(st);
+    }
+    // Les élèves non reconnus rejoignent la feuille dominante du scan (sinon l'onglet actif).
+    const dominant =
+      Object.entries(groups).sort((a, b) => b[1].length - a[1].length)[0]?.[0] ?? liveName;
+    if (unmatched.length > 0) (groups[dominant] ??= []).push(...unmatched);
+
+    // 2) Construire la part de chaque feuille (fusion si « ajouter une page »).
+    const nextWorkspaces: Record<string, SheetWorkspace> = {
+      ...sheetWorkspaces,
+      [liveName]: {
+        sheetData,
+        pages,
+        currentHistoryId,
+        isHistorySynced,
+        mapping: templateMapping,
+      },
+    };
+    const counts: Array<[string, number]> = [];
+    for (const [name, group] of Object.entries(groups)) {
+      const sheet = sheets.find((sh) => sh.name === name);
+      if (!sheet) continue;
+      const prev = name === liveName ? sheetData : sheetWorkspaces[name]?.sheetData ?? null;
+      const prevPages = name === liveName ? pages : sheetWorkspaces[name]?.pages ?? [];
+      const mergeWith = append && prev && prev.students.some(studentHasScore) ? prev : null;
+      let share = buildSheetShare(mergeWith ?? payload, group, mergeWith);
+      const mapping = autoSuggestMapping(sheet, share);
+      share = applyNameSpellCheck(share, loadedTemplate, mapping);
+      share = populateAutoObservations(
+        share,
+        mapping.observationLang ?? detectPreferredObservationLang(share, lang),
+        false,
+        mapping.observationSourceColId
+      );
+      const base = append ? prevPages : [];
+      nextWorkspaces[name] = {
+        sheetData: share,
+        pages: [
+          ...base,
+          { id: `page_${Date.now()}_${name}`, dataUrl, label: `${pagePrefix} ${base.length + 1}` },
+        ],
+        currentHistoryId: null,
+        isHistorySynced: false,
+        mapping,
+      };
+      counts.push([name, group.length]);
+    }
+
+    // 3) Onglet affiché : l'actif s'il a reçu des élèves, sinon la feuille dominante.
+    const showName = groups[liveName] ? liveName : dominant;
+    const shown = nextWorkspaces[showName];
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    setSheetWorkspaces(nextWorkspaces);
+    setSheetData(shown.sheetData);
+    setPages(shown.pages);
+    setCurrentHistoryId(null);
+    setIsHistorySynced(false);
+    if (shown.mapping) setTemplateMapping(shown.mapping);
+    setManualSheetLocked(true);
+
+    // 4) Message récapitulatif.
+    const parts = counts.map(([n, c]) => `${n} (${c})`).join(' · ');
+    const unmatchedNote =
+      unmatched.length === 0
+        ? ''
+        : lang === 'ar'
+        ? ` ${unmatched.length} تلميذ غير معروف وُضعوا في «${dominant}» — يرجى التحقق.`
+        : lang === 'fr'
+        ? ` ${unmatched.length} élève(s) non reconnu(s) placé(s) dans « ${dominant} » — à vérifier.`
+        : ` ${unmatched.length} unrecognized student(s) placed in “${dominant}” — please check.`;
+    setDistributionNotice(
+      (lang === 'ar'
+        ? `تم توزيع المسح تلقائيًا: ${parts}.`
+        : lang === 'fr'
+        ? `Scan réparti automatiquement : ${parts}.`
+        : `Scan distributed automatically: ${parts}.`) + unmatchedNote
+    );
+
+    // 5) Historique : une seule fiche pour le scan complet (toutes pages confondues).
+    try {
+      const newPage: PageImage = {
+        id: `page_${Date.now()}`,
+        dataUrl,
+        label: `${pagePrefix} ${(append && fullScanRef.current ? fullScanRef.current.pages.length : 0) + 1}`,
+      };
+      const prevFull = append ? fullScanRef.current : null;
+      const fullData: GradeSheetData = prevFull
+        ? {
+            ...prevFull.data,
+            students: [...prevFull.data.students, ...payload.students].map((st, i) => ({
+              ...st,
+              numero: i + 1,
+            })),
+          }
+        : payload;
+      const fullPages = [...(prevFull?.pages ?? []), newPage];
+      const saved = await saveHistoryRecord({
+        id: prevFull?.historyId ?? null,
+        sheetData: fullData,
+        thumbnailDataUrl: await createThumbnailDataUrl(fullPages[0].dataUrl),
+        pageCount: fullPages.length,
+        templateFileName: loadedTemplate.fileName,
+      });
+      fullScanRef.current = { data: fullData, historyId: saved.id, pages: fullPages };
+      setHistoryRecords((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
+    } catch (saveErr) {
+      console.warn('Auto-save to local history file skipped:', saveErr);
+    }
+  };
+
   const handleAnalyzeImage = async ({
     dataUrl,
     mimeType,
@@ -644,12 +769,34 @@ export default function App() {
             loadedTemplate.sheets[0]
           : loadedTemplate?.sheets[0];
 
-      const referenceStudents =
-        activeRefSheet && templateMapping
-          ? activeRefSheet.existingRows
-              .map((r) => getExcelRowDisplayName(r, templateMapping))
-              .filter(Boolean)
-          : undefined;
+      const multiSheet = Boolean(loadedTemplate && loadedTemplate.sheets.length > 1);
+      const referenceStudents = multiSheet
+        ? Array.from(
+            new Set(
+              (loadedTemplate?.sheets ?? []).flatMap((sh) => {
+                const m =
+                  templateMapping && templateMapping.sheetName === sh.name
+                    ? templateMapping
+                    : autoSuggestMapping(sh, EMPTY_DASHBOARD_DATA);
+                return sh.existingRows.map((r) => getExcelRowDisplayName(r, m)).filter(Boolean);
+              })
+            )
+          )
+        : activeRefSheet && templateMapping
+        ? activeRefSheet.existingRows
+            .map((r) => getExcelRowDisplayName(r, templateMapping))
+            .filter(Boolean)
+        : undefined;
+
+      // Colonnes de référence pour une page supplémentaire (mode ajout) : celles de l'onglet
+      // actif, sinon celles de n'importe quel onglet déjà rempli.
+      const appendBaseColumns = multiSheet
+        ? (sheetData && sheetData.students.some(studentHasScore)
+            ? sheetData
+            : Object.values(sheetWorkspaces).find((w) => w.sheetData?.students.some(studentHasScore))
+                ?.sheetData
+          )?.columns
+        : sheetData?.columns;
 
       const targetColumns = activeRefSheet
         ? activeRefSheet.columns.filter((c) => c.isEmpty).map((c) => c.headerLabel)
@@ -666,8 +813,7 @@ export default function App() {
           uiLang: lang,
           referenceStudents,
           targetColumns,
-          existingColumns:
-            appendToExisting && sheetData ? sheetData.columns : undefined,
+          existingColumns: appendToExisting ? appendBaseColumns : undefined,
         }),
       });
 
@@ -678,6 +824,12 @@ export default function App() {
       if (!response.ok) {
         notifyIfLicenseRejected(response.status, payload.code);
         throw new Error(payload.error || t.errors.extractFailed);
+      }
+
+      if (multiSheet && loadedTemplate) {
+        await applyScanAcrossSheets(payload, dataUrl, appendToExisting);
+        setActiveTab('injection');
+        return;
       }
 
       const pagePrefix = lang === 'ar' ? 'صفحة' : 'Page';
@@ -743,7 +895,6 @@ export default function App() {
 
       setPages(nextPages);
       setSheetData(nextSheetData);
-      setCheckDistributeAfterScan(true);
 
       // Persist scanned sheet automatically to local history file
       try {
@@ -1105,6 +1256,25 @@ export default function App() {
           />
         )}
 
+      {distributionNotice && loadedTemplate && loadedTemplate.sheets.length > 1 && (
+        <div
+          role="status"
+          className="bg-emerald-50 dark:bg-emerald-950/40 border-b border-emerald-200 dark:border-emerald-900"
+        >
+          <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-2 flex items-start justify-between gap-3 text-sm text-emerald-900 dark:text-emerald-200">
+            <p>{distributionNotice}</p>
+            <button
+              type="button"
+              onClick={() => setDistributionNotice(null)}
+              aria-label="OK"
+              className="shrink-0 px-2 font-semibold cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {distributeOpen && loadedTemplate && distributeSource && (
         <DistributeScanModal
           lang={lang}
@@ -1124,7 +1294,10 @@ export default function App() {
         {activeTab === 'capture' && (
           <CapturePanel
             lang={lang}
-            hasExistingData={Boolean(sheetData)}
+            hasExistingData={
+              Boolean(sheetData) ||
+              Object.values(sheetWorkspaces).some((w) => Boolean(w.sheetData?.students.length))
+            }
             loadedTemplate={loadedTemplate}
             selectedSheetName={templateMapping?.sheetName ?? null}
             onSelectSheetName={handleSelectCaptureSheetName}
