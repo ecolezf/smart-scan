@@ -4,6 +4,7 @@ import { TopBar, type ActiveTab } from './components/TopBar.tsx';
 import { CapturePanel } from './components/CapturePanel.tsx';
 import { ImageInspector } from './components/ImageInspector.tsx';
 import { CompetencyScan } from './components/CompetencyScan.tsx';
+import { SheetTabs } from './components/SheetTabs.tsx';
 import { GradeSpreadsheet } from './components/GradeSpreadsheet.tsx';
 import { GradeStatsDashboard } from './components/GradeStatsDashboard.tsx';
 import { ExcelTemplateInjector } from './components/ExcelTemplateInjector.tsx';
@@ -57,6 +58,15 @@ import {
 
 export type Theme = 'light' | 'dark';
 
+/** Espace de travail isolé pour chaque feuille (onglet) du classeur Excel. */
+interface SheetWorkspace {
+  sheetData: GradeSheetData | null;
+  pages: PageImage[];
+  currentHistoryId: string | null;
+  isHistorySynced: boolean;
+  mapping: ExcelTemplateMapping | null;
+}
+
 const EMPTY_DASHBOARD_DATA: GradeSheetData = {
   metadata: {
     titre: '',
@@ -102,6 +112,7 @@ export default function App() {
   const [templateMapping, setTemplateMapping] = useState<ExcelTemplateMapping | null>(null);
   const [savedSheetJobs, setSavedSheetJobs] = useState<Record<string, MultiSheetInjectionJob>>({});
   const [manualSheetLocked, setManualSheetLocked] = useState(false);
+  const [sheetWorkspaces, setSheetWorkspaces] = useState<Record<string, SheetWorkspace>>({});
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [copiedJustNow, setCopiedJustNow] = useState(false);
@@ -264,6 +275,7 @@ export default function App() {
     const inspected = await inspectExcelTemplate(buffer, file.name);
     setLoadedTemplate(inspected);
     setSavedSheetJobs({});
+    setSheetWorkspaces({});
     setManualSheetLocked(false);
 
     let nextMapping: ExcelTemplateMapping | null = null;
@@ -311,39 +323,58 @@ export default function App() {
     }
   };
 
-  const handleSelectCaptureSheetName = (sheetName: string) => {
+  /**
+   * Bascule vers une autre feuille du classeur : les données scannées de la
+   * feuille actuelle sont mises de côté dans leur propre espace de travail,
+   * et celles de la feuille cible (ou un espace vide) sont chargées.
+   * Rien n'est jamais copié d'une feuille à l'autre.
+   */
+  const switchToSheet = (sheetName: string) => {
     if (!loadedTemplate) return;
     const target = loadedTemplate.sheets.find((s) => s.name === sheetName);
     if (!target) return;
-    setManualSheetLocked(true);
-    const baseGrades: GradeSheetData = sheetData ?? {
-      metadata: {
-        titre: '',
-        etablissement: '',
-        classe: '',
-        matiere: '',
-        periode: '',
-        date: '',
-        professeur: '',
-        baremeParDefaut: 10,
-      },
-      columns: [{ id: 'col_1', label: 'Note', maxScore: 10, coefficient: 1 }],
-      students: [],
-    };
-    const nextMapping = autoSuggestMapping(target, baseGrades);
-    setTemplateMapping(nextMapping);
-    if (sheetData) {
-      let updated = applyNameSpellCheck(sheetData, loadedTemplate, nextMapping);
-      const obsLang =
-        nextMapping.observationLang ?? detectPreferredObservationLang(updated, lang);
-      updated = populateAutoObservations(
-        updated,
-        obsLang,
-        false,
-        nextMapping.observationSourceColId
-      );
-      setSheetData(updated);
+    const currentName = templateMapping?.sheetName;
+    if (currentName === sheetName) return;
+
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
     }
+
+    const nextWorkspaces: Record<string, SheetWorkspace> = currentName
+      ? {
+          ...sheetWorkspaces,
+          [currentName]: {
+            sheetData,
+            pages,
+            currentHistoryId,
+            isHistorySynced,
+            mapping: templateMapping,
+          },
+        }
+      : sheetWorkspaces;
+    setSheetWorkspaces(nextWorkspaces);
+
+    const saved = nextWorkspaces[sheetName];
+    setManualSheetLocked(true);
+    setErrorMessage(null);
+    setSheetData(saved?.sheetData ?? null);
+    setPages(saved?.pages ?? []);
+    setCurrentHistoryId(saved?.currentHistoryId ?? null);
+    setIsHistorySynced(saved?.isHistorySynced ?? false);
+    setTemplateMapping(
+      saved?.mapping ?? autoSuggestMapping(target, saved?.sheetData ?? EMPTY_DASHBOARD_DATA)
+    );
+  };
+
+  const handleSelectCaptureSheetName = (sheetName: string) => {
+    switchToSheet(sheetName);
+  };
+
+  const handleSelectSheetTab = (sheetName: string) => {
+    const hadData = Boolean(sheetWorkspaces[sheetName]?.sheetData);
+    switchToSheet(sheetName);
+    if (activeTab === 'tableau' && !hadData) setActiveTab('capture');
   };
 
   const handleUpdateTemplateSheet = (
@@ -486,26 +517,9 @@ export default function App() {
       if (loadedTemplate && activeRefSheet) {
         let resolvedMapping: ExcelTemplateMapping;
         if (loadedTemplate.sheets.length > 1) {
-          const currentMapping = autoSuggestMapping(activeRefSheet, nextSheetData);
-          const currentMatches = computeStudentMatches(
-            activeRefSheet,
-            currentMapping,
-            nextSheetData.students
-          );
-          const currentMatchedCount = Object.values(currentMatches).filter(
-            (m) => m.matchedExcelRowIndex !== null
-          ).length;
-
-          if (!manualSheetLocked || currentMatchedCount === 0) {
-            const best = findBestMatchingSheet(loadedTemplate.sheets, nextSheetData);
-            if (best.matchedCount > currentMatchedCount || !manualSheetLocked) {
-              resolvedMapping = best.mapping;
-            } else {
-              resolvedMapping = currentMapping;
-            }
-          } else {
-            resolvedMapping = currentMapping;
-          }
+          // Mode onglets : la feuille active est toujours respectée,
+          // on ne bascule jamais automatiquement vers une autre feuille.
+          resolvedMapping = autoSuggestMapping(activeRefSheet, nextSheetData);
         } else {
           resolvedMapping = autoSuggestMapping(activeRefSheet, nextSheetData);
         }
@@ -639,6 +653,16 @@ export default function App() {
       window.clearTimeout(autoSaveTimerRef.current);
       autoSaveTimerRef.current = null;
     }
+    if (loadedTemplate && loadedTemplate.sheets.length > 1) {
+      const currentName = templateMapping?.sheetName;
+      const best = findBestMatchingSheet(loadedTemplate.sheets, record.sheetData);
+      if (currentName && best.mapping.sheetName !== currentName) {
+        setSheetWorkspaces((prev) => ({
+          ...prev,
+          [currentName]: { sheetData, pages, currentHistoryId, isHistorySynced, mapping: templateMapping },
+        }));
+      }
+    }
     setSheetData(record.sheetData);
     setCurrentHistoryId(record.id);
     setIsHistorySynced(true);
@@ -680,51 +704,24 @@ export default function App() {
     }));
   }, []);
 
-  const handleSaveSheetAndScanNext = useCallback(
-    (job: MultiSheetInjectionJob) => {
-      const nextJobs = {
-        ...savedSheetJobs,
-        [job.sheetName]: job,
-      };
-      setSavedSheetJobs(nextJobs);
+  const handleSaveSheetAndScanNext = (job: MultiSheetInjectionJob) => {
+    const nextJobs = {
+      ...savedSheetJobs,
+      [job.sheetName]: job,
+    };
+    setSavedSheetJobs(nextJobs);
 
-      // Prepare for next sheet scan cleanly
-      if (autoSaveTimerRef.current !== null) {
-        window.clearTimeout(autoSaveTimerRef.current);
-        autoSaveTimerRef.current = null;
-      }
-      setSheetData(null);
-      setPages([]);
-      setCurrentHistoryId(null);
-      setIsHistorySynced(false);
-      setManualSheetLocked(false);
-
-      if (loadedTemplate) {
-        const nextUnfilled =
-          loadedTemplate.sheets.find((s) => !nextJobs[s.name]) ?? loadedTemplate.sheets[0];
-        if (nextUnfilled) {
-          const placeholder: GradeSheetData = {
-            metadata: {
-              titre: '',
-              etablissement: '',
-              classe: '',
-              matiere: '',
-              periode: '',
-              date: '',
-              professeur: '',
-              baremeParDefaut: 10,
-            },
-            columns: [{ id: 'col_1', label: 'Note', maxScore: 10, coefficient: 1 }],
-            students: [],
-          };
-          setTemplateMapping(autoSuggestMapping(nextUnfilled, placeholder));
-        }
-      }
-
-      setActiveTab('capture');
-    },
-    [loadedTemplate, savedSheetJobs]
-  );
+    const nextUnfilled = loadedTemplate?.sheets.find(
+      (s) => !nextJobs[s.name] && s.name !== job.sheetName
+    );
+    if (!nextUnfilled) {
+      setActiveTab('injection');
+      return;
+    }
+    const nextHasData = Boolean(sheetWorkspaces[nextUnfilled.name]?.sheetData);
+    switchToSheet(nextUnfilled.name);
+    setActiveTab(nextHasData ? 'tableau' : 'capture');
+  };
 
   const handleDeleteHistoryRecord = async (id: string) => {
     await deleteHistoryRecord(id);
@@ -884,6 +881,24 @@ export default function App() {
         onDisconnectLicense={handleDisconnectLicense}
       />
 
+      {loadedTemplate &&
+        loadedTemplate.sheets.length > 1 &&
+        (activeTab === 'capture' || activeTab === 'tableau' || activeTab === 'injection') && (
+          <SheetTabs
+            lang={lang}
+            activeName={templateMapping?.sheetName ?? null}
+            onSelect={handleSelectSheetTab}
+            tabs={loadedTemplate.sheets.map((sh) => ({
+              name: sh.name,
+              done: Boolean(savedSheetJobs[sh.name]),
+              scannedCount:
+                templateMapping?.sheetName === sh.name
+                  ? sheetData?.students.length ?? 0
+                  : sheetWorkspaces[sh.name]?.sheetData?.students.length ?? 0,
+            }))}
+          />
+        )}
+
       <main className="flex-1 pb-24 md:pb-6">
         {activeTab === 'capture' && (
           <CapturePanel
@@ -1035,6 +1050,7 @@ export default function App() {
             savedSheetJobs={savedSheetJobs}
             onSaveSheetJob={handleSaveSheetJob}
             onSaveSheetAndScanNext={handleSaveSheetAndScanNext}
+            onSwitchSheet={handleSelectSheetTab}
             onUpdateGradeData={handleSheetDataEdited}
             onUploadTemplateFile={handleUploadTemplateFile}
             onUpdateMapping={setTemplateMapping}

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -36,6 +36,7 @@ interface ExcelTemplateInjectorProps {
   savedSheetJobs: Record<string, MultiSheetInjectionJob>;
   onSaveSheetJob: (job: MultiSheetInjectionJob) => void;
   onSaveSheetAndScanNext: (job: MultiSheetInjectionJob) => void;
+  onSwitchSheet: (sheetName: string) => void;
   onUpdateGradeData: (next: GradeSheetData) => void;
   onUploadTemplateFile: (file: File) => Promise<void>;
   onUpdateMapping: (next: ExcelTemplateMapping) => void;
@@ -70,6 +71,7 @@ export const ExcelTemplateInjector: React.FC<ExcelTemplateInjectorProps> = ({
   savedSheetJobs,
   onSaveSheetJob,
   onSaveSheetAndScanNext,
+  onSwitchSheet,
   onUpdateGradeData,
   onUploadTemplateFile,
   onUpdateMapping,
@@ -86,6 +88,11 @@ export const ExcelTemplateInjector: React.FC<ExcelTemplateInjectorProps> = ({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isInjecting, setIsInjecting] = useState(false);
+
+  // Chaque feuille a ses propres corrections manuelles : on repart de zéro à chaque changement d'onglet.
+  useEffect(() => {
+    setManualOverrides({});
+  }, [mapping?.sheetName]);
 
   const activeSheet = useMemo(() => {
     if (!template || !mapping) return null;
@@ -559,9 +566,7 @@ export const ExcelTemplateInjector: React.FC<ExcelTemplateInjectorProps> = ({
                 <select
                   value={mapping.sheetName}
                   onChange={async (e) => {
-                    const nextSheet = template.sheets.find((s) => s.name === e.target.value);
-                    if (!nextSheet) return;
-                    onUpdateTemplateSheet(nextSheet.name, nextSheet);
+                    onSwitchSheet(e.target.value);
                     setManualOverrides({});
                   }}
                   className="w-full min-h-[44px] px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:bg-white dark:focus:bg-slate-800 focus:outline-none focus:border-emerald-700 dark:focus:border-emerald-500"
