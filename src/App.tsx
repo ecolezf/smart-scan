@@ -410,49 +410,100 @@ export default function App() {
     return jobs;
   }, [loadedTemplate, savedSheetJobs, sheetWorkspaces, templateMapping?.sheetName]);
 
-  const openDistribute = () => {
-    if (!loadedTemplate || !sheetData || sheetData.students.length === 0) return;
-    const plan = planDistribution(loadedTemplate.sheets, sheetData);
+  const studentHasScore = (st: GradeSheetData['students'][number]) =>
+    Object.values(st.scores).some(
+      (c) => (c.value !== null && !Number.isNaN(c.value)) || c.rawText.trim() !== ''
+    );
+
+  /**
+   * Source de la répartition : l'onglet actif s'il contient des notes scannées,
+   * sinon l'onglet (autre feuille) qui en contient le plus. Ainsi le bouton est
+   * utilisable depuis n'importe quel onglet, même vide.
+   */
+  const getDistributionSource = ():
+    | { name: string; data: GradeSheetData; pages: PageImage[] }
+    | null => {
+    if (!loadedTemplate || loadedTemplate.sheets.length < 2) return null;
+    const liveName = templateMapping?.sheetName ?? loadedTemplate.sheets[0].name;
+    if (sheetData && sheetData.students.some(studentHasScore)) {
+      return { name: liveName, data: sheetData, pages };
+    }
+    let best: { name: string; data: GradeSheetData; pages: PageImage[] } | null = null;
+    for (const [name, ws] of Object.entries(sheetWorkspaces)) {
+      if (name === liveName || !ws.sheetData) continue;
+      const n = ws.sheetData.students.filter(studentHasScore).length;
+      if (n > 0 && (!best || n > best.data.students.filter(studentHasScore).length)) {
+        best = { name, data: ws.sheetData, pages: ws.pages };
+      }
+    }
+    return best;
+  };
+  const distributionSource = getDistributionSource();
+  const [distributeSource, setDistributeSource] = useState<{
+    name: string;
+    data: GradeSheetData;
+    pages: PageImage[];
+  } | null>(null);
+
+  const startDistribute = (
+    src: { name: string; data: GradeSheetData; pages: PageImage[] } | null
+  ) => {
+    if (!loadedTemplate || !src || src.data.students.length === 0) return;
+    const plan = planDistribution(loadedTemplate.sheets, src.data);
+    setDistributeSource(src);
     setDistributeSuggestions(plan);
     const initial: Record<string, string | null> = {};
-    for (const st of sheetData.students) initial[st.id] = plan[st.id]?.sheetName ?? null;
+    for (const st of src.data.students) initial[st.id] = plan[st.id]?.sheetName ?? null;
     setDistributeAssignments(initial);
     setDistributeOpen(true);
   };
 
-  // Après un scan : si les élèves appartiennent à plusieurs feuilles, proposer la répartition.
+  const openDistribute = () => startDistribute(getDistributionSource());
+
+  // Après un scan : proposer la répartition si des élèves appartiennent à d'autres feuilles.
   useEffect(() => {
     if (!checkDistributeAfterScan) return;
     setCheckDistributeAfterScan(false);
     if (!loadedTemplate || loadedTemplate.sheets.length < 2 || !sheetData) return;
     if (sheetData.students.length === 0) return;
+    const liveName = templateMapping?.sheetName ?? loadedTemplate.sheets[0].name;
     const plan = planDistribution(loadedTemplate.sheets, sheetData);
-    if (countDistinctSheets(plan) >= 2) {
-      setDistributeSuggestions(plan);
-      const initial: Record<string, string | null> = {};
-      for (const st of sheetData.students) initial[st.id] = plan[st.id]?.sheetName ?? null;
-      setDistributeAssignments(initial);
-      setDistributeOpen(true);
-    }
+    const matchedSheets = new Set(
+      Object.values(plan)
+        .map((p) => p.sheetName)
+        .filter((n): n is string => n !== null)
+    );
+    const needsMove = [...matchedSheets].some((n) => n !== liveName);
+    if (needsMove) startDistribute({ name: liveName, data: sheetData, pages });
   }, [checkDistributeAfterScan, loadedTemplate, sheetData]);
 
   const confirmDistribute = () => {
-    if (!loadedTemplate || !sheetData) return;
-    const currentName = templateMapping?.sheetName ?? loadedTemplate.sheets[0]?.name;
-    if (!currentName) return;
+    if (!loadedTemplate || !distributeSource) return;
+    const src = distributeSource;
+    const liveName = templateMapping?.sheetName ?? loadedTemplate.sheets[0]?.name;
+    if (!liveName) return;
 
-    const groups: Record<string, typeof sheetData.students> = {};
-    for (const st of sheetData.students) {
-      const target = distributeAssignments[st.id] ?? currentName;
+    const groups: Record<string, GradeSheetData['students']> = {};
+    for (const st of src.data.students) {
+      const target = distributeAssignments[st.id] ?? src.name;
       (groups[target] ??= []).push(st);
     }
 
+    const shares: Record<string, GradeSheetData> = {};
+    const mappings: Record<string, ExcelTemplateMapping> = {};
     const nextWorkspaces: Record<string, SheetWorkspace> = { ...sheetWorkspaces };
+
     for (const [name, group] of Object.entries(groups)) {
-      const sheet = loadedTemplate.sheets.find((s) => s.name === name);
+      const sheet = loadedTemplate.sheets.find((sh) => sh.name === name);
       if (!sheet) continue;
-      const existing = name === currentName ? null : sheetWorkspaces[name]?.sheetData ?? null;
-      let share = buildSheetShare(sheetData, group, existing);
+      const existing =
+        name === src.name
+          ? null
+          : name === liveName
+          ? sheetData
+          : sheetWorkspaces[name]?.sheetData ?? null;
+      const existingHasScores = Boolean(existing && existing.students.some(studentHasScore));
+      let share = buildSheetShare(src.data, group, existingHasScores ? existing : null);
       const mapping = autoSuggestMapping(sheet, share);
       share = applyNameSpellCheck(share, loadedTemplate, mapping);
       share = populateAutoObservations(
@@ -461,42 +512,61 @@ export default function App() {
         false,
         mapping.observationSourceColId
       );
+      shares[name] = share;
+      mappings[name] = mapping;
       nextWorkspaces[name] = {
         sheetData: share,
-        pages: name === currentName ? pages : sheetWorkspaces[name]?.pages?.length ? sheetWorkspaces[name].pages : pages,
+        pages: name === src.name ? src.pages : src.pages,
         currentHistoryId: null,
         isHistorySynced: false,
         mapping,
       };
     }
 
-    // La feuille active prend sa part ; si elle n'en a pas, on ouvre la première feuille remplie.
-    const activeName = groups[currentName]
-      ? currentName
-      : Object.keys(groups).find((n) => nextWorkspaces[n]?.sheetData) ?? currentName;
-    const activeWs = nextWorkspaces[activeName];
+    // La feuille source se vide si tous ses élèves sont partis ailleurs.
+    if (!shares[src.name]) {
+      nextWorkspaces[src.name] = {
+        sheetData: null,
+        pages: [],
+        currentHistoryId: null,
+        isHistorySynced: false,
+        mapping: sheetWorkspaces[src.name]?.mapping ?? null,
+      };
+    }
 
     if (autoSaveTimerRef.current !== null) {
       window.clearTimeout(autoSaveTimerRef.current);
       autoSaveTimerRef.current = null;
     }
-    if (activeName !== currentName && !groups[currentName]) {
-      nextWorkspaces[currentName] = {
-        sheetData: null,
-        pages: [],
-        currentHistoryId: null,
-        isHistorySynced: false,
-        mapping: templateMapping,
-      };
+
+    // Onglet affiché : sa part s'il en a une, sinon on garde ce qu'il avait,
+    // sauf s'il était la source et s'est vidé (alors on ouvre la 1ère feuille remplie).
+    let showName: string | null = null;
+    if (shares[liveName]) showName = liveName;
+    else if (liveName === src.name) showName = Object.keys(shares)[0] ?? null;
+
+    if (showName) {
+      const ws = nextWorkspaces[showName];
+      if (showName !== liveName) {
+        nextWorkspaces[liveName] = {
+          sheetData: shares[liveName] ?? null,
+          pages: [],
+          currentHistoryId: null,
+          isHistorySynced: false,
+          mapping: templateMapping,
+        };
+      }
+      setSheetData(ws.sheetData);
+      setPages(ws.pages);
+      setCurrentHistoryId(null);
+      setIsHistorySynced(false);
+      if (ws.mapping) setTemplateMapping(ws.mapping);
     }
+
     setSheetWorkspaces(nextWorkspaces);
-    setSheetData(activeWs?.sheetData ?? null);
-    setPages(activeWs?.pages ?? []);
-    setCurrentHistoryId(null);
-    setIsHistorySynced(false);
     setManualSheetLocked(true);
-    if (activeWs?.mapping) setTemplateMapping(activeWs.mapping);
     setDistributeOpen(false);
+    setDistributeSource(null);
     setActiveTab('tableau');
   };
 
@@ -1022,23 +1092,24 @@ export default function App() {
             lang={lang}
             activeName={templateMapping?.sheetName ?? null}
             onSelect={handleSelectSheetTab}
-            onDistribute={sheetData && sheetData.students.length > 0 ? openDistribute : undefined}
+            onDistribute={distributionSource ? openDistribute : undefined}
             tabs={loadedTemplate.sheets.map((sh) => ({
               name: sh.name,
               done: Boolean(savedSheetJobs[sh.name]),
-              scannedCount:
+              scannedCount: (
                 templateMapping?.sheetName === sh.name
-                  ? sheetData?.students.length ?? 0
-                  : sheetWorkspaces[sh.name]?.sheetData?.students.length ?? 0,
+                  ? sheetData
+                  : sheetWorkspaces[sh.name]?.sheetData
+              )?.students.filter(studentHasScore).length ?? 0,
             }))}
           />
         )}
 
-      {distributeOpen && loadedTemplate && sheetData && (
+      {distributeOpen && loadedTemplate && distributeSource && (
         <DistributeScanModal
           lang={lang}
           sheetNames={loadedTemplate.sheets.map((s) => s.name)}
-          students={sheetData.students}
+          students={distributeSource.data.students}
           suggestions={distributeSuggestions}
           assignments={distributeAssignments}
           onChangeAssignment={(id, name) =>
@@ -1120,6 +1191,29 @@ export default function App() {
                     {t.dashboard.emptySub}
                   </p>
                 </div>
+
+                {distributionSource && (
+                  <div className="max-w-lg mx-auto rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 p-3 text-sm text-emerald-900 dark:text-emerald-200 space-y-2">
+                    <p>
+                      {lang === 'ar'
+                        ? `توجد نقاط ممسوحة في الورقة «${distributionSource.name}». وزّعها على أوراقها الصحيحة.`
+                        : lang === 'fr'
+                        ? `Des notes scannées existent dans la feuille « ${distributionSource.name} ». Répartissez-les vers les bonnes feuilles.`
+                        : `Scanned grades exist in sheet “${distributionSource.name}”. Distribute them to the right sheets.`}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={openDistribute}
+                      className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold cursor-pointer"
+                    >
+                      {lang === 'ar'
+                        ? 'توزيع المسح على الأوراق'
+                        : lang === 'fr'
+                        ? 'Répartir le scan sur les feuilles'
+                        : 'Distribute scan across sheets'}
+                    </button>
+                  </div>
+                )}
 
                 <div className="flex items-center justify-center gap-3 flex-wrap pt-1">
                   <button

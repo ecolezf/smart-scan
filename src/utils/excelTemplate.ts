@@ -656,11 +656,18 @@ export function computeStudentMatches(
         }
       }
 
-      const exFull = mapping.fullNameCol
-        ? exRow.cells[mapping.fullNameCol] || ''
-        : `${mapping.nomCol ? exRow.cells[mapping.nomCol] || '' : ''} ${
-            mapping.prenomCol ? exRow.cells[mapping.prenomCol] || '' : ''
-          }`.trim();
+      // On compare avec TOUTES les colonnes de nom détectées (nom, prénom, nom complet),
+      // pour ne pas dépendre d'une détection partielle des en-têtes.
+      const nameCols = Array.from(
+        new Set(
+          [mapping.fullNameCol, mapping.nomCol, mapping.prenomCol].filter(
+            (c): c is number => typeof c === 'number' && c > 0
+          )
+        )
+      );
+      const exFull = Array.from(
+        new Set(nameCols.map((c) => (exRow.cells[c] || '').trim()).filter(Boolean))
+      ).join(' ');
 
       const score = tokenOverlapScore(stFull, exFull);
       if (score > bestScore) {
