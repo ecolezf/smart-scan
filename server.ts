@@ -47,6 +47,49 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
 
+const GEMINI_PRIMARY_MODEL = process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
+// Modèle de secours optionnel (variable d'environnement GEMINI_FALLBACK_MODEL).
+const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || '';
+
+function isTransientGeminiError(message: string): boolean {
+  return /\b503\b|\b500\b|UNAVAILABLE|overloaded|high demand|INTERNAL|fetch failed|ETIMEDOUT|ECONNRESET|timed out|timeout/i.test(
+    message
+  );
+}
+
+/**
+ * Appelle Gemini avec nouvelles tentatives automatiques quand le service est momentanément
+ * surchargé : 3 essais espacés (≈1,2 s puis ≈2,5 s), puis un essai sur le modèle de secours
+ * s'il est configuré. Les erreurs définitives (clé refusée, requête invalide…) ne sont pas répétées.
+ */
+async function generateWithRetry(
+  ai: GoogleGenAI,
+  params: { contents: unknown; config: Record<string, unknown> }
+) {
+  const models = [GEMINI_PRIMARY_MODEL, GEMINI_PRIMARY_MODEL, GEMINI_PRIMARY_MODEL];
+  if (GEMINI_FALLBACK_MODEL && GEMINI_FALLBACK_MODEL !== GEMINI_PRIMARY_MODEL) {
+    models.push(GEMINI_FALLBACK_MODEL);
+  }
+  let lastErr: unknown;
+  for (let i = 0; i < models.length; i++) {
+    try {
+      return await ai.models.generateContent({
+        model: models[i],
+        contents: params.contents as never,
+        config: params.config as never,
+      });
+    } catch (err) {
+      lastErr = err;
+      const message = err instanceof Error ? err.message : String(err);
+      if (!isTransientGeminiError(message) || i === models.length - 1) throw err;
+      const delay = (i === 0 ? 1200 : 2500) + Math.floor(Math.random() * 400);
+      console.warn(`Gemini transient error (attempt ${i + 1}/${models.length}), retrying in ${delay} ms:`, message.slice(0, 200));
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+  throw lastErr;
+}
+
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -2539,8 +2582,7 @@ Règles strictes d'extraction :
 6. Extrais les informations d'en-tête si elles apparaissent sur la feuille (établissement/المؤسسة, classe/القسم, matière/المادة, période/الدورة, professeur/الأستاذ, date, barème).
 7. ${notesLangInstruction}${referenceStudentsHint}`;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateWithRetry(ai, {
         contents: {
           parts: [
             {
@@ -2752,8 +2794,7 @@ Règles strictes :
         }`;
 
         const ai = getGeminiClient();
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+        const response = await generateWithRetry(ai, {
           contents: {
             parts: [
               { inlineData: { mimeType: effectiveMime, data: cleanBase64 } },

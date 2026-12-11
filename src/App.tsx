@@ -821,9 +821,12 @@ export default function App() {
       };
 
       // Une seule nouvelle tentative automatique en cas d'erreur serveur passagère (surcharge, coupure).
+      // Le serveur réessaie déjà plusieurs fois ; en plus, jusqu'à 2 nouvelles tentatives ici
+      // (attentes de 3 s puis 6 s) si le service d'analyse reste momentanément surchargé.
       let response = await fetch(getApiUrl('/api/extract-grades'), requestInit);
-      if (response.status >= 500 && response.status !== 501) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1800));
+      for (const waitMs of [3000, 6000]) {
+        if (response.status < 500 || response.status === 501) break;
+        await new Promise((resolve) => window.setTimeout(resolve, waitMs));
         response = await fetch(getApiUrl('/api/extract-grades'), requestInit);
       }
 
