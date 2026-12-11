@@ -34,6 +34,22 @@ export function planDistribution(
       }
     }
   }
+
+  // Repli : si des élèves n'ont été retrouvés nulle part (feuilles sans liste de noms),
+  // on utilise la classe lue sur la photo (ex. « 1AM2 ») pour viser la feuille du même nom.
+  const compact = (v: string) => v.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  const classe = compact(data.metadata?.classe ?? '');
+  if (classe.length >= 2) {
+    const bySheet = sheets.find((sh) => {
+      const n = compact(sh.name);
+      return n.length >= 2 && (n === classe || classe.includes(n) || n.includes(classe));
+    });
+    if (bySheet) {
+      for (const st of data.students) {
+        if (!result[st.id].sheetName) result[st.id] = { sheetName: bySheet.name, score: 0.1 };
+      }
+    }
+  }
   return result;
 }
 

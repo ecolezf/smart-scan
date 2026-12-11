@@ -798,14 +798,17 @@ export default function App() {
           )?.columns
         : sheetData?.columns;
 
-      const targetColumns = activeRefSheet
-        ? activeRefSheet.columns.filter((c) => c.isEmpty).map((c) => c.headerLabel)
-        : undefined;
+      // Plusieurs feuilles : chacune peut avoir ses propres colonnes, donc on laisse la photo
+      // décider des colonnes de notes (le placement se fait ensuite feuille par feuille).
+      const targetColumns =
+        activeRefSheet && !multiSheet
+          ? activeRefSheet.columns.filter((c) => c.isEmpty).map((c) => c.headerLabel)
+          : undefined;
 
-      const response = await fetch(getApiUrl('/api/extract-grades'), {
+      const requestInit = {
         method: 'POST',
         headers: await getDeviceAuthHeaders(true),
-        credentials: 'include',
+        credentials: 'include' as RequestCredentials,
         body: JSON.stringify({
           imageBase64: dataUrl,
           mimeType,
@@ -815,7 +818,14 @@ export default function App() {
           targetColumns,
           existingColumns: appendToExisting ? appendBaseColumns : undefined,
         }),
-      });
+      };
+
+      // Une seule nouvelle tentative automatique en cas d'erreur serveur passagère (surcharge, coupure).
+      let response = await fetch(getApiUrl('/api/extract-grades'), requestInit);
+      if (response.status >= 500 && response.status !== 501) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1800));
+        response = await fetch(getApiUrl('/api/extract-grades'), requestInit);
+      }
 
       const payload = (await response.json().catch(() => ({}))) as GradeSheetData & {
         error?: string;

@@ -2611,7 +2611,45 @@ Règles strictes d'extraction :
         return;
       }
       console.error('Error in /api/extract-grades:', err);
+      // Causes courantes côté moteur d'analyse : on les distingue pour que le message soit utile.
+      if (/503|UNAVAILABLE|overloaded|high demand/i.test(message)) {
+        res.status(503).json({
+          reason: 'UPSTREAM_UNAVAILABLE',
+          error: isAr
+            ? 'خدمة التحليل مشغولة حاليًا. أعد المحاولة بعد بضع ثوانٍ.'
+            : 'Le service d’analyse est momentanément surchargé. Réessayez dans quelques secondes.',
+        });
+        return;
+      }
+      if (/404|NOT_FOUND|not found for API version|is not supported/i.test(message)) {
+        res.status(502).json({
+          reason: 'MODEL_NOT_FOUND',
+          error: isAr
+            ? 'نموذج التحليل غير متاح. يرجى التحقق من اسم النموذج في إعدادات الخادم.'
+            : 'Le modèle d’analyse est introuvable ou indisponible. Vérifiez le nom du modèle configuré sur le serveur.',
+        });
+        return;
+      }
+      if (/400|INVALID_ARGUMENT|too large|exceeds|token/i.test(message)) {
+        res.status(400).json({
+          reason: 'REQUEST_REJECTED',
+          error: isAr
+            ? 'رفض محرك التحليل الطلب (صورة أو قائمة كبيرة جدًا). جرّب صورة أصغر أو صفحة واحدة.'
+            : 'Le moteur d’analyse a refusé la requête (image ou liste trop volumineuse). Essayez une image plus légère ou une seule page.',
+        });
+        return;
+      }
+      if (/timeout|timed out|ETIMEDOUT|ECONNRESET|fetch failed|ENOTFOUND/i.test(message)) {
+        res.status(504).json({
+          reason: 'UPSTREAM_TIMEOUT',
+          error: isAr
+            ? 'انتهت مهلة الاتصال بخدمة التحليل. أعد المحاولة.'
+            : 'La connexion au service d’analyse a expiré. Réessayez.',
+        });
+        return;
+      }
       res.status(500).json({
+        reason: 'INTERNAL',
         error: isAr
           ? 'حدث خطأ غير متوقع أثناء تحليل الكشف. يرجى المحاولة مجدداً.'
           : 'Une erreur interne est survenue lors de l’analyse du relevé. Veuillez réessayer.',

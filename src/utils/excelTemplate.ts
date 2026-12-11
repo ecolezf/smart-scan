@@ -139,14 +139,21 @@ function detectHeaderRowIndex(worksheet: ExcelJS.Worksheet): number {
     const row = worksheet.getRow(r);
     let nonEmptyTextCount = 0;
     let keywordHits = 0;
+    // Un titre fusionné sur plusieurs colonnes se relit dans chaque colonne : on ignore les
+    // cellules fusionnées secondaires et on ne compte que des textes distincts.
+    const seenTexts = new Set<string>();
 
     for (let c = 1; c <= maxCol; c++) {
-      const txt = readCellText(row.getCell(c));
+      const cell = row.getCell(c);
+      if (cell.isMerged && cell.master && cell.master.address !== cell.address) continue;
+      const txt = readCellText(cell);
       if (!txt) continue;
+      const norm = normalizeForMatch(txt);
+      if (seenTexts.has(norm)) continue;
+      seenTexts.add(norm);
       if (!/^\d+([.,]\d+)?$/.test(txt)) {
         nonEmptyTextCount++;
       }
-      const norm = normalizeForMatch(txt);
       if (HEADER_KEYWORDS.some((kw) => norm.includes(normalizeForMatch(kw)))) {
         keywordHits++;
       }
@@ -375,8 +382,8 @@ export function autoSuggestMapping(
       matriculeCol === null &&
       (norm.includes('matricule') ||
         norm.includes('massar') ||
-        norm.includes('cne') ||
-        norm.includes('ine') ||
+        norm.split(' ').includes('cne') ||
+        norm.split(' ').includes('ine') ||
         norm === 'code' ||
         norm === 'id' ||
         norm.includes('مسار') ||
@@ -388,7 +395,8 @@ export function autoSuggestMapping(
       usedCols.add(col.colIndex);
     } else if (
       fullNameCol === null &&
-      ((norm.includes('nom') && norm.includes('prenom')) ||
+      ((norm.split(' ').some((w) => w === 'nom' || w === 'noms') &&
+        norm.split(' ').some((w) => w === 'prenom' || w === 'prenoms')) ||
         norm.includes('nom complet') ||
         norm === 'eleve' ||
         norm === 'eleves' ||
@@ -483,6 +491,7 @@ export function autoSuggestMapping(
     const match = sortedCandidates.find((ec) => {
       if (assignedGradeCols.has(ec.colIndex)) return false;
       const eNorm = normalizeForMatch(ec.headerLabel);
+      if (!eNorm || !gNorm) return false;
       return eNorm === gNorm || eNorm.includes(gNorm) || gNorm.includes(eNorm);
     });
     if (match) {
