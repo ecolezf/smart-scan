@@ -5,13 +5,7 @@ import { CapturePanel } from './components/CapturePanel.tsx';
 import { ImageInspector } from './components/ImageInspector.tsx';
 import { CompetencyScan } from './components/CompetencyScan.tsx';
 import { SheetTabs } from './components/SheetTabs.tsx';
-import { DistributeScanModal } from './components/DistributeScanModal.tsx';
-import {
-  buildSheetShare,
-  countDistinctSheets,
-  planDistribution,
-  type StudentSheetSuggestion,
-} from './utils/distributeScan.ts';
+import { buildSheetShare, planDistribution } from './utils/distributeScan.ts';
 import { GradeSpreadsheet } from './components/GradeSpreadsheet.tsx';
 import { GradeStatsDashboard } from './components/GradeStatsDashboard.tsx';
 import { ExcelTemplateInjector } from './components/ExcelTemplateInjector.tsx';
@@ -120,11 +114,6 @@ export default function App() {
   const [savedSheetJobs, setSavedSheetJobs] = useState<Record<string, MultiSheetInjectionJob>>({});
   const [manualSheetLocked, setManualSheetLocked] = useState(false);
   const [sheetWorkspaces, setSheetWorkspaces] = useState<Record<string, SheetWorkspace>>({});
-  const [distributeOpen, setDistributeOpen] = useState(false);
-  const [distributeSuggestions, setDistributeSuggestions] = useState<
-    Record<string, StudentSheetSuggestion>
-  >({});
-  const [distributeAssignments, setDistributeAssignments] = useState<Record<string, string | null>>({});
   const [distributionNotice, setDistributionNotice] = useState<string | null>(null);
   const fullScanRef = useRef<{
     data: GradeSheetData;
@@ -446,41 +435,35 @@ export default function App() {
     return best;
   };
   const distributionSource = getDistributionSource();
-  const [distributeSource, setDistributeSource] = useState<{
-    name: string;
-    data: GradeSheetData;
-    pages: PageImage[];
-  } | null>(null);
-
-  const startDistribute = (
-    src: { name: string; data: GradeSheetData; pages: PageImage[] } | null
-  ) => {
+  /**
+   * Répartition en un clic : tous les élèves scannés sont envoyés d'un coup vers la
+   * feuille du classeur où leur nom figure. Les élèves non reconnus rejoignent la
+   * feuille dominante (à vérifier, signalé dans le bandeau).
+   */
+  const distributeAcrossSheets = () => {
+    const src = getDistributionSource();
     if (!loadedTemplate || !src || src.data.students.length === 0) return;
-    const plan = planDistribution(loadedTemplate.sheets, src.data);
-    setDistributeSource(src);
-    setDistributeSuggestions(plan);
-    const initial: Record<string, string | null> = {};
-    for (const st of src.data.students) initial[st.id] = plan[st.id]?.sheetName ?? null;
-    setDistributeAssignments(initial);
-    setDistributeOpen(true);
-  };
-
-  const openDistribute = () => startDistribute(getDistributionSource());
-
-  const confirmDistribute = () => {
-    if (!loadedTemplate || !distributeSource) return;
-    const src = distributeSource;
     const liveName = templateMapping?.sheetName ?? loadedTemplate.sheets[0]?.name;
     if (!liveName) return;
 
-    const groups: Record<string, GradeSheetData['students']> = {};
+    const plan = planDistribution(loadedTemplate.sheets, src.data);
+    const matchedCounts: Record<string, number> = {};
     for (const st of src.data.students) {
-      const target = distributeAssignments[st.id] ?? src.name;
-      (groups[target] ??= []).push(st);
+      const n = plan[st.id]?.sheetName;
+      if (n) matchedCounts[n] = (matchedCounts[n] ?? 0) + 1;
+    }
+    const dominant =
+      Object.entries(matchedCounts).sort((a, b) => b[1] - a[1])[0]?.[0] ?? src.name;
+
+    const groups: Record<string, GradeSheetData['students']> = {};
+    let unmatchedCount = 0;
+    for (const st of src.data.students) {
+      const matched = plan[st.id]?.sheetName ?? null;
+      if (!matched) unmatchedCount++;
+      (groups[matched ?? dominant] ??= []).push(st);
     }
 
     const shares: Record<string, GradeSheetData> = {};
-    const mappings: Record<string, ExcelTemplateMapping> = {};
     const nextWorkspaces: Record<string, SheetWorkspace> = { ...sheetWorkspaces };
 
     for (const [name, group] of Object.entries(groups)) {
@@ -503,10 +486,9 @@ export default function App() {
         mapping.observationSourceColId
       );
       shares[name] = share;
-      mappings[name] = mapping;
       nextWorkspaces[name] = {
         sheetData: share,
-        pages: name === src.name ? src.pages : src.pages,
+        pages: src.pages,
         currentHistoryId: null,
         isHistorySynced: false,
         mapping,
@@ -529,11 +511,11 @@ export default function App() {
       autoSaveTimerRef.current = null;
     }
 
-    // Onglet affiché : sa part s'il en a une, sinon on garde ce qu'il avait,
-    // sauf s'il était la source et s'est vidé (alors on ouvre la 1ère feuille remplie).
+    // Onglet affiché : l'actif s'il a reçu des élèves ; sinon, si l'actif était la source
+    // et s'est vidé, la feuille dominante.
     let showName: string | null = null;
     if (shares[liveName]) showName = liveName;
-    else if (liveName === src.name) showName = Object.keys(shares)[0] ?? null;
+    else if (liveName === src.name) showName = dominant in shares ? dominant : Object.keys(shares)[0] ?? null;
 
     if (showName) {
       const ws = nextWorkspaces[showName];
@@ -555,10 +537,28 @@ export default function App() {
 
     setSheetWorkspaces(nextWorkspaces);
     setManualSheetLocked(true);
-    setDistributeOpen(false);
-    setDistributeSource(null);
+
+    const parts = Object.entries(groups)
+      .map(([n, g]) => `${n} (${g.length})`)
+      .join(' · ');
+    const unmatchedNote =
+      unmatchedCount === 0
+        ? ''
+        : lang === 'ar'
+        ? ` ${unmatchedCount} تلميذ غير معروف وُضعوا في «${dominant}» — يرجى التحقق.`
+        : lang === 'fr'
+        ? ` ${unmatchedCount} élève(s) non reconnu(s) placé(s) dans « ${dominant} » — à vérifier.`
+        : ` ${unmatchedCount} unrecognized student(s) placed in “${dominant}” — please check.`;
+    setDistributionNotice(
+      (lang === 'ar'
+        ? `تم توزيع المسح على كل الأوراق: ${parts}.`
+        : lang === 'fr'
+        ? `Scan réparti sur toutes les feuilles : ${parts}.`
+        : `Scan distributed across all sheets: ${parts}.`) + unmatchedNote
+    );
     setActiveTab('tableau');
   };
+  const openDistribute = distributeAcrossSheets;
 
   const handleSelectCaptureSheetName = (sheetName: string) => {
     switchToSheet(sheetName);
@@ -1273,21 +1273,6 @@ export default function App() {
             </button>
           </div>
         </div>
-      )}
-
-      {distributeOpen && loadedTemplate && distributeSource && (
-        <DistributeScanModal
-          lang={lang}
-          sheetNames={loadedTemplate.sheets.map((s) => s.name)}
-          students={distributeSource.data.students}
-          suggestions={distributeSuggestions}
-          assignments={distributeAssignments}
-          onChangeAssignment={(id, name) =>
-            setDistributeAssignments((prev) => ({ ...prev, [id]: name }))
-          }
-          onConfirm={confirmDistribute}
-          onClose={() => setDistributeOpen(false)}
-        />
       )}
 
       <main className="flex-1 pb-24 md:pb-6">
